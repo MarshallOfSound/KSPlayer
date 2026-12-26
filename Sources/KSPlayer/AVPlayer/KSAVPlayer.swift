@@ -82,6 +82,7 @@ public class KSAVPlayer {
     private var shouldSeekTo = TimeInterval(0)
     private var playerLooper: AVPlayerLooper?
     private var statusObservation: NSKeyValueObservation?
+    private var durationObservation: NSKeyValueObservation?
     private var loadedTimeRangesObservation: NSKeyValueObservation?
     private var bufferEmptyObservation: NSKeyValueObservation?
     private var likelyToKeepUpObservation: NSKeyValueObservation?
@@ -256,19 +257,35 @@ extension KSAVPlayer {
             }
             if let playableVideo {
                 naturalSize = playableVideo.naturalSize
+            } else if Self.mayLackVideoTracks(trackCount: item.tracks.count, isExternalPlaybackActive: isExternalPlaybackActive) {
+                naturalSize = item.presentationSize
             } else {
                 error = NSError(errorCode: .videoTracksUnplayable)
                 return
             }
             // 默认选择第一个声道
             item.tracks.filter { $0.assetTrack?.mediaType.rawValue == AVMediaType.audio.rawValue }.dropFirst().forEach { $0.isEnabled = false }
-            duration = item.duration.seconds
+            duration = Self.finiteSeconds(item.duration)
             let estimatedDataRates = item.tracks.compactMap { $0.assetTrack?.estimatedDataRate }
             fileSize = Double(estimatedDataRates.reduce(0, +)) * duration / 8
             isReadyToPlay = true
         } else if item.status == .failed {
             error = item.error
         }
+    }
+
+    /// While an AirPlay receiver plays the item, it does the loading and the item
+    /// has no tracks here. That is not a failure. An item that does have tracks,
+    /// none of them playable video, still is.
+    static func mayLackVideoTracks(trackCount: Int, isExternalPlaybackActive: Bool) -> Bool {
+        isExternalPlaybackActive && trackCount == 0
+    }
+
+    /// A receiver reports times late, so they start out as NaN or indefinite.
+    /// Callers convert these to Int, which traps on NaN.
+    static func finiteSeconds(_ time: CMTime) -> TimeInterval {
+        let seconds = time.seconds
+        return seconds.isFinite ? seconds : 0
     }
 
     private func updatePlayableDuration(item: AVPlayerItem) {
@@ -287,7 +304,8 @@ extension KSAVPlayer {
 
     private func playOrPause() {
         if playbackState == .playing {
-            if loadState == .playable {
+            // A receiver buffers for itself, so there is no local buffer to wait for.
+            if loadState == .playable || isExternalPlaybackActive {
                 player.play()
                 player.rate = playbackRate
             }
@@ -327,6 +345,7 @@ extension KSAVPlayer {
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
         statusObservation?.invalidate()
+        durationObservation?.invalidate()
         loadedTimeRangesObservation?.invalidate()
         bufferEmptyObservation?.invalidate()
         likelyToKeepUpObservation?.invalidate()
@@ -337,6 +356,10 @@ extension KSAVPlayer {
         statusObservation = playerItem.observe(\.status) { [weak self] item, _ in
             guard let self else { return }
             self.updateStatus(item: item)
+        }
+        durationObservation = playerItem.observe(\.duration) { [weak self] item, _ in
+            guard let self, self.isReadyToPlay, self.duration == 0 else { return }
+            self.duration = Self.finiteSeconds(item.duration)
         }
         loadedTimeRangesObservation = playerItem.observe(\.loadedTimeRanges) { [weak self] item, _ in
             guard let self else { return }
@@ -369,7 +392,7 @@ extension KSAVPlayer: MediaPlayerProtocol {
                 return TimeInterval(shouldSeekTo)
             } else {
                 // 防止卡主
-                return isReadyToPlay ? player.currentTime().seconds : 0
+                return isReadyToPlay ? Self.finiteSeconds(player.currentTime()) : 0
             }
         }
         set {
