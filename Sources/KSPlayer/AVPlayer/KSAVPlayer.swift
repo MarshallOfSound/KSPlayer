@@ -80,6 +80,7 @@ public class KSAVPlayer {
     private let playerView = KSAVPlayerView()
     private var urlAsset: AVURLAsset
     private var shouldSeekTo = TimeInterval(0)
+    private var pendingSeek: PendingSeek?
     private var playerLooper: AVPlayerLooper?
     private var statusObservation: NSKeyValueObservation?
     private var durationObservation: NSKeyValueObservation?
@@ -427,11 +428,21 @@ extension KSAVPlayer: MediaPlayerProtocol {
             self?.bufferingProgress = 0
         }
         let tolerance: CMTime = options.isAccurateSeek ? .zero : .positiveInfinity
-        player.seek(to: CMTime(seconds: time), toleranceBefore: tolerance, toleranceAfter: tolerance) {
-            [weak self] finished in
+        let seek = PendingSeek { [weak self] seek, finished in
             guard let self else { return }
-            self.shouldSeekTo = 0
+            // A newer seek may have replaced this one.
+            if self.pendingSeek === seek {
+                self.pendingSeek = nil
+                self.shouldSeekTo = 0
+            }
             completion(finished)
+        }
+        pendingSeek = seek
+        player.seek(to: CMTime(seconds: time), toleranceBefore: tolerance, toleranceAfter: tolerance) { finished in
+            seek.finish(finished)
+        }
+        if isExternalPlaybackActive {
+            seek.watchReceiver(item: player.currentItem)
         }
     }
 
@@ -611,5 +622,55 @@ public extension AVAsset {
                 handler(nil)
             }
         }
+    }
+}
+
+/// A seek that reports its end once.
+///
+/// An AirPlay receiver may land on a keyframe seconds away from the requested
+/// time. AVPlayer then never calls the seek's completion handler, and playback
+/// stays paused. So during AirPlay the item's jump to its new time ends the seek
+/// too, as does a deadline.
+final class PendingSeek {
+    static let receiverDeadline: TimeInterval = 15
+
+    private var onFinish: ((PendingSeek, Bool) -> Void)?
+    private var jumpObserver: NSObjectProtocol?
+    private var deadline: DispatchWorkItem?
+
+    init(onFinish: @escaping (PendingSeek, Bool) -> Void) {
+        self.onFinish = onFinish
+    }
+
+    deinit {
+        stopWatching()
+    }
+
+    func finish(_ finished: Bool) {
+        runOnMainThread { [self] in
+            guard let onFinish else { return }
+            self.onFinish = nil
+            stopWatching()
+            onFinish(self, finished)
+        }
+    }
+
+    func watchReceiver(item: AVPlayerItem?, deadline seconds: TimeInterval = PendingSeek.receiverDeadline) {
+        guard let item, onFinish != nil else { return }
+        jumpObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemTimeJumped, object: item, queue: .main) { [weak self] notification in
+            // The first jump, while the receiver is still loading, has no time.
+            guard let item = notification.object as? AVPlayerItem, item.currentTime().seconds.isFinite else { return }
+            self?.finish(true)
+        }
+        let work = DispatchWorkItem { [weak self] in self?.finish(true) }
+        deadline = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func stopWatching() {
+        if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
+        jumpObserver = nil
+        deadline?.cancel()
+        deadline = nil
     }
 }
